@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import { IDatabase, Character, UserSaveData, AccountAuthResult } from './Database';
 import { Config } from '../core/config';
 import { GameData } from '../core/GameData';
+import { normalizeCharacterInventoryGears } from '../utils/GearInventory';
 
 type AccountRecord = {
     email: string;
@@ -103,6 +104,8 @@ export class JsonAdapter implements IDatabase {
         if (!character) {
             return character;
         }
+
+        normalizeCharacterInventoryGears(character);
 
         const xp = Math.max(0, Number(character.xp ?? 0));
         const normalizedLevel = GameData.getPlayerLevelFromXp(xp);
