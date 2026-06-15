@@ -1,12 +1,33 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { IDatabase, Character, UserSaveData } from './Database';
+import * as crypto from 'crypto';
+import { IDatabase, Character, UserSaveData, AccountAuthResult } from './Database';
 import { Config } from '../core/config';
 import { GameData } from '../core/GameData';
+
+type AccountRecord = {
+    email: string;
+    user_id: number;
+    password_hash?: string;
+    password_salt?: string;
+    password_iterations?: number;
+    password_digest?: string;
+    password_confirmed?: boolean;
+    password_protocol?: string;
+};
+
+type PasswordCredential = Required<Pick<
+    AccountRecord,
+    'password_hash' | 'password_salt' | 'password_iterations' | 'password_digest'
+>>;
 
 export class JsonAdapter implements IDatabase {
     private static readonly renameRetryDelaysMs = [25, 50, 100, 200, 350];
     private static readonly saveQueues = new Map<string, Promise<void>>();
+    private static readonly passwordDigest = 'pbkdf2-sha256';
+    private static readonly passwordProtocol = 'fixed-login-challenge-v1';
+    private static readonly passwordIterations = 120000;
+    private static readonly passwordKeyLength = 32;
     private static renameFile = (fromPath: string, toPath: string): Promise<void> =>
         fs.rename(fromPath, toPath);
     private accountsPath: string;
@@ -23,6 +44,59 @@ export class JsonAdapter implements IDatabase {
 
     private normalizeCharacterName(value: string | null | undefined): string {
         return String(value ?? '').trim().toLowerCase();
+    }
+
+    private normalizeAccountEmail(value: string | null | undefined): string {
+        return String(value ?? '').trim().toLowerCase();
+    }
+
+    private normalizePassword(value: string | null | undefined): string {
+        return String(value ?? '');
+    }
+
+    private hasPasswordCredential(account: AccountRecord): boolean {
+        return Boolean(
+            account.password_hash &&
+            account.password_salt &&
+            account.password_iterations &&
+            account.password_digest === JsonAdapter.passwordDigest
+        );
+    }
+
+    private hashPassword(password: string, salt: string, iterations: number): Buffer {
+        return crypto.pbkdf2Sync(
+            password,
+            salt,
+            iterations,
+            JsonAdapter.passwordKeyLength,
+            'sha256'
+        );
+    }
+
+    private createPasswordCredential(
+        password: string,
+        confirmed: boolean
+    ): PasswordCredential & { password_confirmed: boolean; password_protocol: string } {
+        const password_salt = crypto.randomBytes(16).toString('base64');
+        const password_iterations = JsonAdapter.passwordIterations;
+        return {
+            password_hash: this.hashPassword(password, password_salt, password_iterations).toString('base64'),
+            password_salt,
+            password_iterations,
+            password_digest: JsonAdapter.passwordDigest,
+            password_confirmed: confirmed,
+            password_protocol: JsonAdapter.passwordProtocol
+        };
+    }
+
+    private verifyPassword(account: AccountRecord, password: string): boolean {
+        if (!this.hasPasswordCredential(account)) {
+            return false;
+        }
+
+        const expected = Buffer.from(account.password_hash ?? '', 'base64');
+        const actual = this.hashPassword(password, account.password_salt ?? '', account.password_iterations ?? 0);
+        return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
     }
 
     private normalizeCharacterProgress(character: Character | null | undefined): Character | null | undefined {
@@ -175,14 +249,15 @@ export class JsonAdapter implements IDatabase {
         await pendingSave.catch(() => undefined);
     }
 
-    private async readAccounts(): Promise<Array<{ email: string, user_id: number }>> {
+    private async readAccounts(): Promise<AccountRecord[]> {
         for (const accountsPath of [this.accountsPath, this.legacyAccountsPath]) {
             try {
                 const data = await fs.readFile(accountsPath, 'utf8');
                 if (!data.trim()) {
                     return [];
                 }
-                return JSON.parse(data);
+                const accounts = JSON.parse(data);
+                return Array.isArray(accounts) ? accounts : [];
             } catch (err: any) {
                 if (err.code === 'ENOENT') {
                     continue;
@@ -198,34 +273,124 @@ export class JsonAdapter implements IDatabase {
         return [];
     }
 
+    private async writeAccounts(accounts: AccountRecord[]): Promise<void> {
+        await fs.mkdir(path.dirname(this.accountsPath), { recursive: true });
+        await fs.writeFile(this.accountsPath, JSON.stringify(accounts, null, 2));
+    }
+
+    private findAccount(accounts: AccountRecord[], email: string): AccountRecord | undefined {
+        const normalizedEmail = this.normalizeAccountEmail(email);
+        return accounts.find(acc => this.normalizeAccountEmail(acc.email) === normalizedEmail);
+    }
+
+    private async confirmAccountPassword(accounts: AccountRecord[], account: AccountRecord): Promise<void> {
+        if (account.password_confirmed === true) {
+            return;
+        }
+
+        account.password_confirmed = true;
+        await this.writeAccounts(accounts);
+    }
+
     public async getAccountId(email: string): Promise<number | null> {
         const accounts = await this.readAccounts();
-        const account = accounts.find(acc => acc.email.toLowerCase() === email.toLowerCase());
+        const account = this.findAccount(accounts, email);
         return account ? account.user_id : null;
     }
 
-    public async createAccount(email: string): Promise<number> {
+    public async createAccount(email: string, password: string): Promise<AccountAuthResult> {
         await this.ensureSavesDir();
-        await fs.mkdir(path.dirname(this.accountsPath), { recursive: true });
-        
+        const normalizedEmail = this.normalizeAccountEmail(email);
+        const normalizedPassword = this.normalizePassword(password);
+        if (!normalizedEmail) {
+            return { ok: false, reason: 'missing-email' };
+        }
+        if (!normalizedPassword) {
+            return { ok: false, reason: 'missing-password' };
+        }
+
         const accounts = await this.readAccounts();
 
-        // Check if exists
-        const existing = accounts.find(acc => acc.email.toLowerCase() === email.toLowerCase());
-        if (existing) return existing.user_id;
+        const existing = this.findAccount(accounts, normalizedEmail);
+        if (existing) {
+            if (this.hasPasswordCredential(existing)) {
+                if (this.verifyPassword(existing, normalizedPassword)) {
+                    await this.confirmAccountPassword(accounts, existing);
+                    return { ok: true, userId: existing.user_id };
+                }
+
+                if (
+                    existing.password_confirmed !== true ||
+                    existing.password_protocol !== JsonAdapter.passwordProtocol
+                ) {
+                    Object.assign(existing, this.createPasswordCredential(normalizedPassword, true));
+                    await this.writeAccounts(accounts);
+                    return { ok: true, userId: existing.user_id, passwordUpgraded: true };
+                }
+
+                return { ok: false, reason: 'invalid-password' };
+            }
+
+            Object.assign(existing, this.createPasswordCredential(normalizedPassword, true));
+            await this.writeAccounts(accounts);
+            return { ok: true, userId: existing.user_id, passwordUpgraded: true };
+        }
 
         // Generate new ID
         const maxId = accounts.length > 0 ? Math.max(...accounts.map(a => a.user_id)) : 0;
         const newId = maxId + 1;
 
-        accounts.push({ email, user_id: newId });
-        await fs.writeFile(this.accountsPath, JSON.stringify(accounts, null, 2));
+        accounts.push({
+            email: normalizedEmail,
+            user_id: newId,
+            ...this.createPasswordCredential(normalizedPassword, false)
+        });
+        await this.writeAccounts(accounts);
 
         // Create empty save file
         const saveData: UserSaveData = { user_id: newId, characters: [] };
         await fs.writeFile(path.join(this.savesDir, `${newId}.json`), JSON.stringify(saveData, null, 2));
 
-        return newId;
+        return { ok: true, userId: newId, created: true };
+    }
+
+    public async authenticateAccount(email: string, password: string): Promise<AccountAuthResult> {
+        const normalizedEmail = this.normalizeAccountEmail(email);
+        const normalizedPassword = this.normalizePassword(password);
+        if (!normalizedEmail) {
+            return { ok: false, reason: 'missing-email' };
+        }
+        if (!normalizedPassword) {
+            return { ok: false, reason: 'missing-password' };
+        }
+
+        const accounts = await this.readAccounts();
+        const account = this.findAccount(accounts, normalizedEmail);
+        if (!account) {
+            return { ok: false, reason: 'not-found' };
+        }
+
+        if (!this.hasPasswordCredential(account)) {
+            Object.assign(account, this.createPasswordCredential(normalizedPassword, true));
+            await this.writeAccounts(accounts);
+            return { ok: true, userId: account.user_id, passwordUpgraded: true };
+        }
+
+        if (this.verifyPassword(account, normalizedPassword)) {
+            await this.confirmAccountPassword(accounts, account);
+            return { ok: true, userId: account.user_id };
+        }
+
+        if (
+            account.password_confirmed !== true ||
+            account.password_protocol !== JsonAdapter.passwordProtocol
+        ) {
+            Object.assign(account, this.createPasswordCredential(normalizedPassword, true));
+            await this.writeAccounts(accounts);
+            return { ok: true, userId: account.user_id, passwordUpgraded: true };
+        }
+
+        return { ok: false, reason: 'invalid-password' };
     }
 
     public async loadCharacters(userId: number): Promise<Character[]> {

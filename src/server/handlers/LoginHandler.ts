@@ -4,10 +4,40 @@ import { BitBuffer } from '../network/protocol/bitBuffer';
 import { Config } from '../core/config';
 import * as crypto from 'crypto';
 import { JsonAdapter } from '../database/JsonAdapter';
+import { AccountAuthFailureReason, AccountAuthResult } from '../database/Database';
 
 const db = new JsonAdapter();
+const FIXED_LOGIN_SID = 0;
 
 export class LoginHandler {
+    private static getAuthFailureMessage(reason: AccountAuthFailureReason): string {
+        switch (reason) {
+            case 'not-found':
+                return 'Account not found';
+            case 'invalid-password':
+                return 'Invalid password';
+            case 'missing-email':
+                return 'Email is required';
+            case 'missing-password':
+                return 'Password is required';
+            default:
+                return 'Login failed';
+        }
+    }
+
+    private static async completeSuccessfulLogin(
+        client: Client,
+        email: string,
+        result: Extract<AccountAuthResult, { ok: true }>
+    ): Promise<void> {
+        client.userId = result.userId;
+        client.account = { email, user_id: result.userId };
+        client.authenticated = true;
+        client.characters = await db.loadCharacters(result.userId);
+
+        LoginHandler.sendCharacterList(client);
+    }
+
     static async handleLoginVersion(client: Client, data: Buffer): Promise<void> {
         // 0x11
         await client.resetForLoginCycle('login version');
@@ -15,8 +45,9 @@ export class LoginHandler {
         const br = new BitReader(data);
         const version = br.readMethod9();
         
-        // Generate Challenge
-        const sid = crypto.randomInt(0, 65536);
+        // The legacy client derives the submitted credential from this challenge.
+        // Keep it stable so the JSON-backed server can verify repeat logins.
+        const sid = FIXED_LOGIN_SID;
         const secret = Buffer.from(Config.SECRET, 'hex');
         const sidBytes = Buffer.alloc(2);
         sidBytes.writeUInt16BE(sid);
@@ -53,38 +84,13 @@ export class LoginHandler {
 
         console.log(`[Login] Create Account: ${email}`);
         
-        // Create or Get User
-        // Note: Python logic just gets or creates. We should ideally verify logic.
-        // Assuming "Create" packet implies registration.
-        
-        // We'll mimic Python `get_or_create_user_id`
-        // Wait, `get_or_create_user_id` is used in `handle_login_create`.
-        
-        // NOTE: In a real app we'd hash passwords. Here we are following the Python "no-auth" logic mostly?
-        // Actually Python didn't check password in `handle_login_create`. It just creates.
-        
-        // TODO: We need to properly implement `get_or_create_user_id` logic inside DB adapter
-        // Currently `JsonAdapter.createAccount` does it.
-        
-        // However, `get_or_create_user_id` in Python:
-        // checks `Accounts.json`. If email exists -> return ID. Else -> Create.
-        // So it's idempotent.
-
-        // Is there a strict "Register" vs "Login"? 
-        // 0x13 is handle_login_create.
-        // 0x14 is handle_login_authenticate.
-        
-        let userId = await db.getAccountId(email);
-        if (!userId) {
-            userId = await db.createAccount(email);
+        const result = await db.createAccount(email, password);
+        if (!result.ok) {
+            LoginHandler.sendPopup(client, LoginHandler.getAuthFailureMessage(result.reason), true);
+            return;
         }
-        
-        client.userId = userId;
-        client.account = { email, user_id: userId };
-        client.authenticated = true;
-        client.characters = await db.loadCharacters(userId);
 
-        LoginHandler.sendCharacterList(client);
+        await LoginHandler.completeSuccessfulLogin(client, email, result);
     }
 
     static async handleLoginAuthenticate(client: Client, data: Buffer): Promise<void> {
@@ -100,23 +106,13 @@ export class LoginHandler {
 
         console.log(`[Login] Authenticate: ${email}`);
 
-        const userId = await db.getAccountId(email);
-
-        if (!userId) {
-            // Send Popup "Account not found"
-            LoginHandler.sendPopup(client, "Account not found", true);
+        const result = await db.authenticateAccount(email, encPassword);
+        if (!result.ok) {
+            LoginHandler.sendPopup(client, LoginHandler.getAuthFailureMessage(result.reason), true);
             return;
         }
 
-        // Validate password? Python `handle_login_authenticate` DOES NOT validate password!
-        // It just `load_accounts()` and checks if email exists.
-        
-        client.userId = userId;
-        client.account = { email, user_id: userId };
-        client.authenticated = true;
-        client.characters = await db.loadCharacters(userId);
-
-        LoginHandler.sendCharacterList(client);
+        await LoginHandler.completeSuccessfulLogin(client, email, result);
     }
 
     static sendCharacterList(client: Client): void {

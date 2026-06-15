@@ -3,6 +3,12 @@ export interface UserAccount {
     user_id: number;
 }
 
+export type AccountAuthFailureReason = 'not-found' | 'invalid-password' | 'missing-email' | 'missing-password';
+
+export type AccountAuthResult =
+    | { ok: true; userId: number; created?: boolean; passwordUpgraded?: boolean }
+    | { ok: false; reason: AccountAuthFailureReason };
+
 export interface Character {
     name: string;
     class: string;
@@ -43,7 +49,8 @@ export interface UserSaveData {
 
 export interface IDatabase {
     getAccountId(email: string): Promise<number | null>;
-    createAccount(email: string): Promise<number>;
+    createAccount(email: string, password: string): Promise<AccountAuthResult>;
+    authenticateAccount(email: string, password: string): Promise<AccountAuthResult>;
     loadCharacters(userId: number): Promise<Character[]>;
     saveCharacters(userId: number, characters: Character[]): Promise<void>;
     isCharacterNameTaken(name: string): Promise<boolean>;
