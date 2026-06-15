@@ -35,9 +35,9 @@ async function withTempDatabase(test: (db: JsonAdapter, dataDir: string) => Prom
     }
 }
 
-async function testNewAccountsConfirmFirstLoginCredential(): Promise<void> {
+async function testNewAccountsRejectWrongPassword(): Promise<void> {
     await withTempDatabase(async (db, dataDir) => {
-        const created = await db.createAccount('Player@Example.com', 'create-flow-credential');
+        const created = await db.createAccount('Player@Example.com', 'account-credential');
         assert.deepEqual(created, { ok: true, userId: 1, created: true });
 
         const accounts = readAccounts(dataDir);
@@ -48,25 +48,48 @@ async function testNewAccountsConfirmFirstLoginCredential(): Promise<void> {
         assert.equal(typeof accounts[0].password_salt, 'string');
         assert.equal(accounts[0].password_digest, 'pbkdf2-sha256');
         assert.equal(accounts[0].password_iterations, 120000);
-        assert.equal(accounts[0].password_confirmed, false);
+        assert.equal(accounts[0].password_confirmed, true);
         assert.equal(accounts[0].password_protocol, 'fixed-login-challenge-v1');
         assert.equal(fs.existsSync(path.join(dataDir, 'data', 'saves', '1.json')), true);
 
-        assert.deepEqual(await db.authenticateAccount('player@example.com', 'login-flow-credential'), {
-            ok: true,
-            userId: 1,
-            passwordUpgraded: true
-        });
-        assert.equal(readAccounts(dataDir)[0].password_confirmed, true);
-
-        assert.deepEqual(await db.authenticateAccount('player@example.com', 'login-flow-credential'), {
-            ok: true,
-            userId: 1
-        });
         assert.deepEqual(await db.authenticateAccount('player@example.com', 'wrong-password'), {
             ok: false,
             reason: 'invalid-password'
         });
+        assert.deepEqual(await db.authenticateAccount('player@example.com', 'account-credential'), {
+            ok: true,
+            userId: 1
+        });
+    });
+}
+
+async function testUnconfirmedHashedAccountsStillRequireMatch(): Promise<void> {
+    await withTempDatabase(async (db, dataDir) => {
+        assert.deepEqual(await db.createAccount('pending@example.com', 'first-password'), {
+            ok: true,
+            userId: 1,
+            created: true
+        });
+
+        const accounts = readAccounts(dataDir);
+        accounts[0].password_confirmed = false;
+        accounts[0].password_protocol = 'older-test-protocol';
+        fs.writeFileSync(path.join(dataDir, 'data', 'Accounts.json'), JSON.stringify(accounts, null, 2));
+
+        assert.deepEqual(await db.authenticateAccount('pending@example.com', 'wrong-password'), {
+            ok: false,
+            reason: 'invalid-password'
+        });
+        assert.equal(readAccounts(dataDir)[0].password_protocol, 'older-test-protocol');
+
+        assert.deepEqual(await db.authenticateAccount('pending@example.com', 'first-password'), {
+            ok: true,
+            userId: 1
+        });
+
+        const confirmed = readAccounts(dataDir)[0];
+        assert.equal(confirmed.password_confirmed, true);
+        assert.equal(confirmed.password_protocol, 'fixed-login-challenge-v1');
     });
 }
 
@@ -122,7 +145,8 @@ async function testMissingCredentialsAreRejected(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-    await testNewAccountsConfirmFirstLoginCredential();
+    await testNewAccountsRejectWrongPassword();
+    await testUnconfirmedHashedAccountsStillRequireMatch();
     await testLegacyAccountPasswordUpgrade();
     await testMissingCredentialsAreRejected();
     console.log('account_password_auth_regression: ok');

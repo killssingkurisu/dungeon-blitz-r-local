@@ -284,11 +284,15 @@ export class JsonAdapter implements IDatabase {
     }
 
     private async confirmAccountPassword(accounts: AccountRecord[], account: AccountRecord): Promise<void> {
-        if (account.password_confirmed === true) {
+        if (
+            account.password_confirmed === true &&
+            account.password_protocol === JsonAdapter.passwordProtocol
+        ) {
             return;
         }
 
         account.password_confirmed = true;
+        account.password_protocol = JsonAdapter.passwordProtocol;
         await this.writeAccounts(accounts);
     }
 
@@ -319,15 +323,6 @@ export class JsonAdapter implements IDatabase {
                     return { ok: true, userId: existing.user_id };
                 }
 
-                if (
-                    existing.password_confirmed !== true ||
-                    existing.password_protocol !== JsonAdapter.passwordProtocol
-                ) {
-                    Object.assign(existing, this.createPasswordCredential(normalizedPassword, true));
-                    await this.writeAccounts(accounts);
-                    return { ok: true, userId: existing.user_id, passwordUpgraded: true };
-                }
-
                 return { ok: false, reason: 'invalid-password' };
             }
 
@@ -343,7 +338,7 @@ export class JsonAdapter implements IDatabase {
         accounts.push({
             email: normalizedEmail,
             user_id: newId,
-            ...this.createPasswordCredential(normalizedPassword, false)
+            ...this.createPasswordCredential(normalizedPassword, true)
         });
         await this.writeAccounts(accounts);
 
@@ -379,15 +374,6 @@ export class JsonAdapter implements IDatabase {
         if (this.verifyPassword(account, normalizedPassword)) {
             await this.confirmAccountPassword(accounts, account);
             return { ok: true, userId: account.user_id };
-        }
-
-        if (
-            account.password_confirmed !== true ||
-            account.password_protocol !== JsonAdapter.passwordProtocol
-        ) {
-            Object.assign(account, this.createPasswordCredential(normalizedPassword, true));
-            await this.writeAccounts(accounts);
-            return { ok: true, userId: account.user_id, passwordUpgraded: true };
         }
 
         return { ok: false, reason: 'invalid-password' };
