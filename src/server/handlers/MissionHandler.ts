@@ -1303,9 +1303,17 @@ export class MissionHandler {
                 levelScope,
                 client.pendingDungeonCompletionFlushActive
             );
+        const sharedProgressTotals = usesSharedDungeonProgress(currentLevel) && levelScope
+            ? getSharedDungeonProgressTotals(levelScope)
+            : { total: 0, defeated: 0 };
+        const sharedProgressFullClearCompletion =
+            completionPercent >= 100 &&
+            sharedProgressTotals.total > 0 &&
+            sharedProgressTotals.defeated >= sharedProgressTotals.total;
         const serverValidatedDungeonCompletion =
             forceSharedDungeonCompletionAllowed ||
             allowCraftTownTutorialClientCompletion ||
+            sharedProgressFullClearCompletion ||
             (defeatedDungeonBossForcesCompletion && dungeonCompletionObjectivesMet);
         if (
             serverValidatedDungeonCompletion &&
@@ -1369,6 +1377,7 @@ export class MissionHandler {
             clearedDungeon &&
             dungeonRequiresSpecificCompletionObjectives &&
             !forceSharedDungeonCompletionAllowed &&
+            !sharedProgressFullClearCompletion &&
             !dungeonCompletionObjectivesMet
         ) {
             return;
@@ -1829,6 +1838,10 @@ export class MissionHandler {
         const activeCutsceneScope = String(client.activeDungeonCutsceneScope ?? '').trim();
         if (activeCutsceneScope === levelScope) {
             return true;
+        }
+
+        if (usesSharedDungeonProgress(currentLevel) && !defeatedDungeonBossForcesCompletion) {
+            return false;
         }
 
         if (!defeatedDungeonBossForcesCompletion) {
@@ -3098,6 +3111,12 @@ export class MissionHandler {
             LevelConfig.normalizeLevelName(client.currentLevel || String(client.character?.CurrentLevel?.name ?? '')) ||
             client.currentLevel ||
             String(client.character?.CurrentLevel?.name ?? '');
+        if (usesSharedDungeonProgress(currentLevel)) {
+            const totals = getSharedDungeonProgressTotals(levelScope);
+            if (totals.total > 0 && totals.defeated >= totals.total) {
+                return true;
+            }
+        }
         if (!MissionHandler.requiresCompletionBossDefeatForDungeon(currentLevel)) {
             return true;
         }
@@ -3118,12 +3137,7 @@ export class MissionHandler {
             LevelConfig.normalizeLevelName(client.currentLevel || String(client.character?.CurrentLevel?.name ?? '')) ||
             client.currentLevel ||
             String(client.character?.CurrentLevel?.name ?? '');
-        const waitForCutsceneEnd =
-            String(client.activeDungeonCutsceneScope ?? '').trim() === levelScope ||
-            (
-                MissionHandler.hasPostDeathBossCutscene(currentLevel) &&
-                MissionHandler.hasMetRequiredDungeonCompletionObjectives(client, currentLevel, levelScope)
-            );
+        const waitForCutsceneEnd = String(client.activeDungeonCutsceneScope ?? '').trim() === levelScope;
 
         return {
             forcedDungeonCompletionScope: levelScope,

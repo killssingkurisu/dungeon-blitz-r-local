@@ -28,6 +28,9 @@ type FakeClient = {
     currentRoomId: number;
     clientEntID: number;
     playerSpawned: boolean;
+    syncAnchorStartedAt: number;
+    syncAnchorToken: number;
+    syncAnchorCharacterName: string;
     startedRoomEvents: Set<string>;
     entities: Map<number, any>;
     lastDoorId: number;
@@ -69,6 +72,9 @@ function createFakeClient(name: string, friends: Array<{ name: string; isRequest
         currentRoomId: 0,
         clientEntID: 0,
         playerSpawned: false,
+        syncAnchorStartedAt: 0,
+        syncAnchorToken: 0,
+        syncAnchorCharacterName: '',
         startedRoomEvents: new Set<string>(),
         entities: new Map<number, any>(),
         lastDoorId: -1,
@@ -139,6 +145,44 @@ function decodeFriendStatus(payload: Buffer): {
         level = br.readMethod6(6);
     }
     return { name, isRequest, online, displayName, classId, level };
+}
+
+function decodeFriendList(payload: Buffer): Array<{
+    name: string;
+    isRequest: boolean;
+    online: boolean;
+    displayName: string;
+    classId: number;
+    level: number;
+}> {
+    const br = new BitReader(payload);
+    const count = br.readMethod4();
+    const entries: Array<{
+        name: string;
+        isRequest: boolean;
+        online: boolean;
+        displayName: string;
+        classId: number;
+        level: number;
+    }> = [];
+
+    for (let index = 0; index < count; index += 1) {
+        const name = br.readMethod13();
+        const isRequest = br.readMethod15();
+        const online = br.readMethod15();
+        let displayName = name;
+        let classId = 0;
+        let level = 0;
+        if (online) {
+            displayName = br.readMethod15() ? br.readMethod13() : name;
+            classId = br.readMethod6(2);
+            level = br.readMethod6(6);
+        }
+
+        entries.push({ name, isRequest, online, displayName, classId, level });
+    }
+
+    return entries;
 }
 
 function decodeFriendRemoved(payload: Buffer): string {
@@ -268,6 +312,80 @@ function testBlankSavedFriendNamesAreDroppedFromFullList(): void {
     assert.equal(br.readMethod4(), 1, 'blank saved friend entries should not be sent to the client');
     assert.equal(br.readMethod13(), 'Elmayuk');
     assert.equal(br.readMethod15(), false);
+}
+
+function testFullFriendListSerializesEntriesWithoutPaddingCorruption(): void {
+    const client = createFakeClient('Viewer', [
+        { name: 'Waennfer', isRequest: false },
+        { name: 'duifusow', isRequest: false }
+    ]);
+    const rogueFriend = createFakeClient('Waennfer');
+    const mageFriend = createFakeClient('Duifusow');
+    rogueFriend.character.class = 'Rogue';
+    rogueFriend.character.level = 17;
+    mageFriend.character.class = 'Mage';
+    mageFriend.character.level = 23;
+
+    GlobalState.sessionsByToken.set(rogueFriend.token, rogueFriend as never);
+    GlobalState.sessionsByToken.set(mageFriend.token, mageFriend as never);
+    GlobalState.sessionsByCharacterName.set(normalizeCharacterKey(rogueFriend.character.name), rogueFriend as never);
+    GlobalState.sessionsByCharacterName.set(normalizeCharacterKey(mageFriend.character.name), mageFriend as never);
+
+    SocialHandler.handleRequestFriendList(client as never, Buffer.alloc(0));
+
+    const packet = client.sentPackets.find((entry) => entry.id === 0xCA);
+    assert.ok(packet, 'friend-list request should send a full friend list');
+    assert.deepEqual(decodeFriendList(packet!.payload), [
+        {
+            name: 'Waennfer',
+            isRequest: false,
+            online: true,
+            displayName: 'Waennfer',
+            classId: 1,
+            level: 17
+        },
+        {
+            name: 'duifusow',
+            isRequest: false,
+            online: true,
+            displayName: 'Duifusow',
+            classId: 2,
+            level: 23
+        }
+    ]);
+}
+
+function testOnlineFriendNotificationsAreDedupedUntilRealDisconnect(): void {
+    (SocialHandler as unknown as { notifiedOnlineCharacterKeys?: Set<string> })
+        .notifiedOnlineCharacterKeys?.clear();
+
+    const viewer = createFakeClient('Viewer', [{ name: 'Runner', isRequest: false }]);
+    const runner = createFakeClient('Runner', [{ name: 'Viewer', isRequest: false }]);
+    viewer.token = 11101;
+    runner.token = 11102;
+
+    GlobalState.sessionsByToken.set(viewer.token, viewer as never);
+    GlobalState.sessionsByToken.set(runner.token, runner as never);
+    GlobalState.sessionsByCharacterName.set(normalizeCharacterKey(viewer.character.name), viewer as never);
+    GlobalState.sessionsByCharacterName.set(normalizeCharacterKey(runner.character.name), runner as never);
+
+    SocialHandler.handleSessionReady(runner as never);
+    SocialHandler.handleSessionReady(runner as never);
+
+    let statusUpdates = viewer.sentPackets
+        .filter((packet) => packet.id === 0x92)
+        .map((packet) => decodeFriendStatus(packet.payload));
+    assert.equal(statusUpdates.length, 1, 'repeated session-ready events should not repeat online bubbles');
+    assert.equal(statusUpdates[0].name, 'Runner');
+    assert.equal(statusUpdates[0].online, true);
+
+    SocialHandler.handleSessionClose(runner as never, false);
+    SocialHandler.handleSessionReady(runner as never);
+
+    statusUpdates = viewer.sentPackets
+        .filter((packet) => packet.id === 0x92)
+        .map((packet) => decodeFriendStatus(packet.payload));
+    assert.deepEqual(statusUpdates.map((entry) => entry.online), [true, false, true]);
 }
 
 async function testPendingFriendRequestResendsVisiblePrompt(): Promise<void> {
@@ -626,6 +744,14 @@ async function main(): Promise<void> {
 
         GlobalState.sessionsByCharacterName.clear();
         GlobalState.sessionsByToken.clear();
+        testFullFriendListSerializesEntriesWithoutPaddingCorruption();
+
+        GlobalState.sessionsByCharacterName.clear();
+        GlobalState.sessionsByToken.clear();
+        testOnlineFriendNotificationsAreDedupedUntilRealDisconnect();
+
+        GlobalState.sessionsByCharacterName.clear();
+        GlobalState.sessionsByToken.clear();
         await testPendingFriendRequestResendsVisiblePrompt();
 
         GlobalState.sessionsByCharacterName.clear();
@@ -677,6 +803,7 @@ async function main(): Promise<void> {
         GlobalState.partyByMember.clear();
         GlobalState.pendingTeleports.clear();
         testTeleportToUnlockedPartyDungeonStartsTransfer();
+
     } finally {
         GlobalState.sessionsByCharacterName = sessionsByCharacterName;
         GlobalState.sessionsByToken = sessionsByToken;

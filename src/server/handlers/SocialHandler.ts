@@ -58,6 +58,7 @@ export class SocialHandler {
     private static readonly TELEPORT_COMMAND_PREFIXES = ['/teleport:', 'teleport:'];
     private static readonly TELEPORT_COST_GOLD = 20_000;
     private static readonly DREAD_TELEPORT_COST_GOLD = 40_000;
+    private static readonly notifiedOnlineCharacterKeys: Set<string> = new Set();
     private static readonly TELEPORT_DESTINATIONS: Map<
         string,
         { level: string; dreadLevel: string; displayName: string }
@@ -92,6 +93,29 @@ export class SocialHandler {
         return GlobalState.getActiveSessionByCharacterName(key);
     }
 
+    private static hasOtherActiveSessionForCharacter(client: Client, characterKey: string): boolean {
+        if (!characterKey) {
+            return false;
+        }
+
+        for (const session of GlobalState.sessionsByToken.values()) {
+            if (session === client || !session?.character) {
+                continue;
+            }
+
+            const socket = (session as unknown as { socket?: { destroyed?: boolean; readyState?: string } }).socket;
+            if (socket && (socket.destroyed || socket.readyState !== 'open')) {
+                continue;
+            }
+
+            if (SocialHandler.normalizeName(session.character.name) === characterKey) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static findSessionByEntityId(entityId: number): Client | null {
         for (const session of GlobalState.sessionsByToken.values()) {
             if (session.clientEntID === entityId && session.character) {
@@ -111,12 +135,6 @@ export class SocialHandler {
             case 'paladin':
             default:
                 return 0;
-        }
-    }
-
-    private static appendBuffer(bb: BitBuffer, buffer: Buffer): void {
-        for (const byte of buffer) {
-            bb.writeMethod11(byte, 8);
         }
     }
 
@@ -394,9 +412,13 @@ export class SocialHandler {
         return removed ?? null;
     }
 
-    private static buildFriendStatusPayload(friendName: string, isRequest: boolean, session: Client | null): Buffer {
+    private static writeFriendStatusFields(
+        bb: BitBuffer,
+        friendName: string,
+        isRequest: boolean,
+        session: Client | null
+    ): void {
         const normalizedFriendName = String(friendName ?? '').trim();
-        const bb = new BitBuffer(false);
         bb.writeMethod13(normalizedFriendName);
         bb.writeMethod15(isRequest);
 
@@ -412,7 +434,11 @@ export class SocialHandler {
             bb.writeMethod6(SocialHandler.classIdFromName(String(session.character.class ?? 'Paladin')), 2);
             bb.writeMethod6(Math.max(1, Math.min(Number(session.character.level ?? 1), 63)), 6);
         }
+    }
 
+    private static buildFriendStatusPayload(friendName: string, isRequest: boolean, session: Client | null): Buffer {
+        const bb = new BitBuffer(false);
+        SocialHandler.writeFriendStatusFields(bb, friendName, isRequest, session);
         return bb.toBuffer();
     }
 
@@ -449,13 +475,11 @@ export class SocialHandler {
         bb.writeMethod4(friends.length);
 
         for (const friend of friends) {
-            SocialHandler.appendBuffer(
+            SocialHandler.writeFriendStatusFields(
                 bb,
-                SocialHandler.buildFriendStatusPayload(
-                    friend.name,
-                    friend.isRequest,
-                    SocialHandler.getOnlineSession(friend.name)
-                )
+                friend.name,
+                friend.isRequest,
+                SocialHandler.getOnlineSession(friend.name)
             );
         }
 
@@ -1057,7 +1081,15 @@ export class SocialHandler {
             return;
         }
 
-        SocialHandler.notifyFriendsAboutStatus(client, true);
+        const characterKey = SocialHandler.normalizeName(client.character.name);
+        const alreadyAnnouncedOnline = SocialHandler.notifiedOnlineCharacterKeys.has(characterKey) ||
+            SocialHandler.hasOtherActiveSessionForCharacter(client, characterKey);
+        if (characterKey && !alreadyAnnouncedOnline) {
+            SocialHandler.notifiedOnlineCharacterKeys.add(characterKey);
+            SocialHandler.notifyFriendsAboutStatus(client, true);
+        } else if (characterKey) {
+            SocialHandler.notifiedOnlineCharacterKeys.add(characterKey);
+        }
         SocialHandler.broadcastPartyUpdateForMember(client.character.name);
         GuildHandler.handleSessionReady(client);
     }
@@ -1067,7 +1099,11 @@ export class SocialHandler {
             return;
         }
 
-        SocialHandler.notifyFriendsAboutStatus(client, false);
+        const characterKey = SocialHandler.normalizeName(client.character.name);
+        if (!SocialHandler.hasOtherActiveSessionForCharacter(client, characterKey)) {
+            SocialHandler.notifiedOnlineCharacterKeys.delete(characterKey);
+            SocialHandler.notifyFriendsAboutStatus(client, false);
+        }
         SocialHandler.broadcastPartyUpdateForMember(client.character.name);
         GuildHandler.handleSessionClose(client);
     }

@@ -65,6 +65,33 @@ export class CharacterHandler {
             : getCharacterRuntimeLevel(character, configuredLevel);
     }
 
+    private static getStartedRoomIdsForLevel(client: Client, levelName: string): number[] {
+        const normalizedLevel = LevelConfig.normalizeLevelName(levelName);
+        if (!normalizedLevel) {
+            return [];
+        }
+
+        const roomIds = new Set<number>();
+        for (const key of client.startedRoomEvents) {
+            const separatorIndex = key.lastIndexOf(':');
+            if (separatorIndex <= 0) {
+                continue;
+            }
+
+            const eventLevel = LevelConfig.normalizeLevelName(key.substring(0, separatorIndex));
+            if (eventLevel !== normalizedLevel) {
+                continue;
+            }
+
+            const roomId = Number(key.substring(separatorIndex + 1));
+            if (Number.isFinite(roomId) && roomId >= 0) {
+                roomIds.add(Math.round(roomId));
+            }
+        }
+
+        return Array.from(roomIds.values()).sort((left, right) => left - right);
+    }
+
     private static async saveCharacterSnapshot(client: Client): Promise<void> {
         if (!client.character) {
             return;
@@ -974,10 +1001,16 @@ export class CharacterHandler {
                      syncAnchorStartedAt = other.syncAnchorStartedAt > 0 ? other.syncAnchorStartedAt : Date.now();
                      syncAnchorToken = other.syncAnchorToken > 0 ? other.syncAnchorToken : token;
                      syncAnchorCharacterName = String(other.syncAnchorCharacterName || other.character.name).trim();
-                     // NOTE: Do NOT sync syncRoomId or syncStartedRoomIds here.
-                     // Room progress replay causes null errors in the Flash client when
-                     // it receives room event start packets before the level SWF is loaded.
-                     // Room progress will sync naturally as the Flash client loads rooms.
+                     const otherRoomId = Number(other.currentRoomId);
+                     if (Number.isFinite(otherRoomId) && otherRoomId >= 0) {
+                         syncRoomId = Math.round(otherRoomId);
+                     }
+                     const startedRoomIds = CharacterHandler.getStartedRoomIdsForLevel(other, normalizedTarget);
+                     if (syncRoomId !== undefined && !startedRoomIds.includes(syncRoomId)) {
+                         startedRoomIds.push(syncRoomId);
+                         startedRoomIds.sort((left, right) => left - right);
+                     }
+                     syncStartedRoomIds = startedRoomIds.length > 0 ? startedRoomIds : syncStartedRoomIds;
                      syncEntryLevel = syncEntryLevel || LevelConfig.normalizeLevelName(other.entryLevel) || undefined;
                      syncQuestProgress = syncQuestProgress ?? (Number.isFinite(Number(other.character.questTrackerState))
                          ? Math.max(0, Math.min(100, Math.round(Number(other.character.questTrackerState))))
@@ -1276,10 +1309,11 @@ export class CharacterHandler {
 
         SocialHandler.handleSessionReady(client);
         
-        // Spawn NPCs
+        const restoredRoomProgress = LevelHandler.restoreTransferredRoomProgress(client, entry);
+        // Spawn NPCs after restored room progress is applied so late dungeon joins
+        // do not resurrect already-cleared room spawns.
         EntityHandler.rescaleDungeonEntitiesForParty(client);
         LevelHandler.spawnLevelNpcs(client, entry.targetLevel);
-        const restoredRoomProgress = LevelHandler.restoreTransferredRoomProgress(client, entry);
         if (!restoredRoomProgress) {
             LevelHandler.primeTutorialRoomEvents(client);
         }
